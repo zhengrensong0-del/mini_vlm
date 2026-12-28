@@ -1,0 +1,10 @@
+# 模型权重、训练日志与 Checkpoint
+siglip-base-224/
+runs/
+checkpoints/
+
+# Python / IDE / 系统
+__pycache__/
+*.pyc
+.idea/
+.DS_Store
