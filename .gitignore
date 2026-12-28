@@ -8,3 +8,5 @@ __pycache__/
 *.pyc
 .idea/
 .DS_Store
+results_5060ti/
+*.tar.gz

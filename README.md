@@ -1,6 +1,6 @@
 # mini-vlm
 
-基于自研手写语言底座（`Qwen2.5-0.5B`）+ 预训练视觉编码器（`SigLIP-base-patch16-224`），从零搭建并微调的轻量级**遥感多模态视觉语言模型（Mini-LLaVA 架构）**，全流程在单机 Apple M1 Pro (16GB) 上完成训练与验证。
+基于自研手写语言底座（`Qwen2.5-0.5B`）+ 预训练视觉编码器（`SigLIP-base-patch16-224`），从零搭建并微调的轻量级**遥感多模态视觉语言模型（Mini-LLaVA 架构）**，完整覆盖 **Stage 1 图文对齐 → Stage 2 手写 LoRA SFT → Stage 3 手写多模态 DPO** 后训练全流程。
 
 ## 架构与核心手写组件
 
@@ -17,33 +17,32 @@
   - 实现 `inject_lora` 自动遍历替换目标线性层（24 层 `q_proj/v_proj` 仅增加 `540,672` 参数，占 `0.109%`）
 - **多模态拼装与训练/推理闭环**（[vlm.py](vlm.py)）：
   - 手写 `VisionProjector`（`768 → 896 → 896` 2 层 MLP）
-  - 扩展 `qwen_model.py` 支持 `inputs_embeds` 输入，实现视觉 token 与文本 token 拼接
+  - 扩展 `qwen_model.py` 支持 `inputs_embeds` 输入，实现 196 个视觉 token 与文本 token 拼接
   - 手写带 `-100` **Label Masking** 与 **Next-Token Shift** 的因果语言建模 Loss
   - 支持带 **KV Cache** 的多模态自回归推理（Prefill 一次性缓存 196 个视觉 token，Decode 每步仅前向 1 个文本 token）
-- **遥感数据工程与两阶段微调流水线**（[dataset.py](dataset.py)、[train.py](train.py)）：
-  - 基于公开遥感图文数据集 **RSICD**（`arampacha/rsicd`，30 类地物），实现动态右 Padding `collate_fn` 与末尾 `eos_token_id` 拼接
-  - 两阶段训练：**Stage 1** 冻结底座仅训 Projector（`0.254%` 参数，`lr=1e-3`）→ **Stage 2** 注入 LoRA 联合微调 Projector + LoRA（`0.345%` 参数，`lr=2e-4`）
-  - 集成梯度累积（`batch=2 × accum=8 = 等效 batch 16`）、梯度裁剪（`max_norm=1.0`）、余弦退火学习率、TensorBoard 监控与仅 `3.91 MB` 的轻量增量 Checkpoint 保存
-
-- **多模态 DPO 偏好对齐**（[dpo.py](dpo.py)）：
-  - 纯 PyTorch 手写 `compute_seq_logps` 与 `dpo_loss`（隐式 KL 约束 + `-F.logsigmoid` 数值稳定实现）
-  - **零双份显存复用技巧**：将 Stage 2 SFT LoRA 通过 `merge_weights()` 合并进底座后注入全新 DPO LoRA，前向时通过 `disable_lora()` 临时置零 `scaling` 充当冻结 `ref_model`，省去第二份 588M 模型显存
-  - 构造跨遥感地物类别硬负样本对，初始步验证 `loss = 0.6931 (ln 2), margin = 0.000`，训练后 `loss → 0.57, margin → +0.26, acc → 100%`（增量权重仅 `1.06 MB`）
+- **遥感数据工程与三阶段后训练流水线**（[dataset.py](dataset.py)、[train.py](train.py)、[dpo.py](dpo.py)）：
+  - 基于公开遥感图文数据集 **RSICD**（`arampacha/rsicd`，8,734 张训练图 / 1,093 张测试图，30 类地物），实现动态右 Padding `collate_fn`
+  - **Stage 1（图文对齐）**：冻结底座仅训 Projector（`0.254%` 参数，`lr=1e-3`，`val_loss: 2.62 → 2.58`）
+  - **Stage 2（LoRA SFT）**：联合微调 Projector + LoRA（`0.345%` 参数，`lr=2e-4`，`val_loss → 2.48`，权重仅 `3.91 MB`）
+  - **Stage 3（多模态 DPO）**：纯 PyTorch 手写 `compute_seq_logps` 与 `dpo_loss`；利用 `merge_weights()` + `disable_lora()` 复用同一份底座充当冻结 `ref_model`，实现**零双份模型显存开销**
 
 ## 遥感测试集评测结果（[eval_and_chat.py](eval_and_chat.py)）
 
-在 RSICD 未见测试集（随机均衡抽取 20 张跨类别遥感影像）上的对比：
+在 RSICD 全量训练集（8,734 张图，RTX 5060 Ti 16G）完成训练后，于 **100 张跨 30 类未见测试图** 上的评测对比：
 
-| 实验配置 | 可训练参数量 | BLEU-1 | ROUGE-L |
-|---|---|---|---|
-| Baseline（未对齐随机 Projector） | 0 | 21.38 | 17.57 |
-| 400 样本微调（Stage1 1ep + Stage2 2ep） | 2.03M (0.345%) | 38.88 | 25.00 |
-| **2000 样本微调（Stage1 2ep + Stage2 2ep）** | **2.03M (0.345%)** | **60.28 (+38.90)** | **42.49 (+24.92)** |
+| 阶段 | 可训练参数量 | 验证集 Val Loss | BLEU-1 | ROUGE-L |
+|---|---|---|---|---|
+| **Baseline（未对齐随机 Projector）** | 0 | — | 14.02 | 11.63 |
+| **Stage 2: 全量 SFT（Projector + LoRA）** | **2.03M (0.345%)** | **2.4832** | **59.46 (+45.44)** | **44.72 (+33.09)** |
+| Stage 3: 纯 DPO（`lr=5e-5`, 546 steps） | 0.54M (0.092%) | — | 48.67 (-10.79) | 35.27 (-9.45) |
 
-**典型定性案例（2000 样本微调后，未见测试图）**：
-- `airport_50.jpg` → *"Many planes are parked in an airport."*
-- `port_60.jpg` → *"Many boats are near a port with many green trees."*
-- `playground_51.jpg` → *"a playground is surrounded by several green trees and a road."*
-- `pond_57.jpg` → *"a pond is surrounded by many green trees and a road."*
+**全量 SFT 典型定性案例（未见测试图）**：
+- `airport_50.jpg` → *"several planes are parked near a terminal with a parking lot."*
+- `port_60.jpg` → *"many boats are in a port near some buildings and a road."*
+- `playground_51.jpg` → *"a playground is surrounded by many green trees and buildings."*
+- `pond_57.jpg` → *"some green trees and meadows are around an irregular pond."*
 
-> **数据工程排错记录**：初版实验截取前 400 条样本时，发现测试集输出高度趋同——排查文件名后发现 RSICD 原始存储按地物类别字母排序（前 400 条几乎全为 `airport`/`bareland`）。在截取前增加 `.shuffle(seed=42)` 修复类别偏斜后，模型在 30 类跨场景遥感图上取得了真实泛化效果。
+## 工程排错与 Badcase 复盘（实战记录）
+
+1. **数据集按类排序导致的类别偏斜**：初版截取前 400 条样本时发现测试集输出高度趋同，排查文件名发现 RSICD 原始存储按地物类别字母排序（前 400 条几乎全为 `airport`/`bareland`）。在截取前增加 `.shuffle(seed=42)` 修复偏斜后，30 类跨场景泛化效果显著恢复。
+2. **DPO 过优化与复读机退化（Reward Hacking / Likelihood Displacement）**：全量 Stage 3 纯 DPO 在 `lr=5e-5` 跑满 546 步后，`dpo/loss` 降至 `0.0729`、`reward_margin` 升至 `+2.63`，但测试集 BLEU-1 从 `59.46` 反而跌至 `48.67`，并出现关键词重复（如 `"ports of port with docks"`）甚至语言串码现象。原因在于跨类离线负样本易被模型学到“堆砌类别关键词”的捷径，同时纯 DPO 在打压负样本时连带破坏了通用语法与 `<|im_end|>` 概率分布。后续优化方向：加入 **SFT NLL 正则项（RPO）**、将 DPO 学习率降至 `5e-6 ~ 1e-5` 并增大 KL 约束 $\beta \in [0.3, 0.5]$、采用 SFT On-policy 硬负样本。
