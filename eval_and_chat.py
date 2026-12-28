@@ -91,24 +91,47 @@ def run_eval(model: MiniVLM, test_ds: RSICDDataset, device: str, label: str, sho
 
 
 if __name__ == "__main__":
-    device = "mps" if torch.backends.mps.is_available() else "cpu"
-    test_ds = RSICDDataset(split="test", max_samples=20)
+    import argparse
+    import os
+    from dpo import merge_all_lora
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--siglip_dir", type=str, default="./siglip-base-224")
+    parser.add_argument("--qwen_dir", type=str, default="../mini_qwen/qwen2.5-0.5b")
+    parser.add_argument("--sft_ckpt", type=str, default="./checkpoints/mini_vlm_lora.pt")
+    parser.add_argument("--dpo_ckpt", type=str, default="./checkpoints/mini_vlm_dpo_lora.pt")
+    parser.add_argument("--test_samples", type=int, default=20, help="0 表示全量 1093 张测试图")
+    args = parser.parse_args()
+
+    device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+    max_test = None if args.test_samples == 0 else args.test_samples
+    test_ds = RSICDDataset(split="test", max_samples=max_test, siglip_dir=args.siglip_dir, qwen_dir=args.qwen_dir)
 
     # 1. 微调前 (未对齐的随机 Projector)
     print("================ 1. 微调前 (Baseline) ================")
-    model = MiniVLM().to(device=device, dtype=torch.bfloat16)
+    model = MiniVLM(siglip_dir=args.siglip_dir, qwen_dir=args.qwen_dir).to(device=device, dtype=torch.bfloat16)
     b1_before, rl_before = run_eval(model, test_ds, device, label="微调前", show_n=5)
 
-    # 2. 微调后 (注入 LoRA 并加载 3.91MB checkpoint)
-    print("================ 2. 微调后 (Projector + LoRA) ================")
+    # 2. Stage 2 SFT (Projector + LoRA)
+    print("================ 2. Stage 2 SFT (Projector + LoRA) ================")
     inject_lora(model.llm, target_names=("q_proj", "v_proj"), r=8, alpha=16.0)
-    ckpt = torch.load("./checkpoints/mini_vlm_lora.pt", map_location=device, weights_only=True)
-    missing, unexpected = model.load_state_dict(ckpt, strict=False)
+    ckpt = torch.load(args.sft_ckpt, map_location=device, weights_only=True)
+    _, unexpected = model.load_state_dict(ckpt, strict=False)
     assert len(unexpected) == 0, f"存在未匹配的权重 key: {unexpected}"
-    print(f"已加载 {len(ckpt)} 个微调权重张量 (unexpected=0)")
+    b1_sft, rl_sft = run_eval(model, test_ds, device, label="SFT", show_n=5)
 
-    b1_after, rl_after = run_eval(model, test_ds, device, label="微调后", show_n=5)
+    # 3. Stage 3 SFT + DPO (若存在 DPO checkpoint 则自动评测)
+    b1_dpo, rl_dpo = None, None
+    if os.path.exists(args.dpo_ckpt):
+        print("================ 3. Stage 3 SFT + DPO ================")
+        merge_all_lora(model)
+        inject_lora(model.llm, target_names=("q_proj", "v_proj"), r=8, alpha=16.0)
+        dpo_ckpt = torch.load(args.dpo_ckpt, map_location=device, weights_only=True)
+        _, unexpected = model.load_state_dict(dpo_ckpt, strict=False)
+        assert len(unexpected) == 0, f"存在未匹配的 DPO 权重 key: {unexpected}"
+        b1_dpo, rl_dpo = run_eval(model, test_ds, device, label="SFT+DPO", show_n=5)
 
     print("================ 最终对比汇总 ================")
-    print(f"BLEU-1 : {b1_before*100:.2f} -> {b1_after*100:.2f}  (+{(b1_after - b1_before)*100:.2f})")
-    print(f"ROUGE-L: {rl_before*100:.2f} -> {rl_after*100:.2f}  (+{(rl_after - rl_before)*100:.2f})")
+    print(f"Baseline -> SFT    | BLEU-1: {b1_before*100:.2f} -> {b1_sft*100:.2f} (+{(b1_sft-b1_before)*100:.2f}) | ROUGE-L: {rl_before*100:.2f} -> {rl_sft*100:.2f}")
+    if b1_dpo is not None:
+        print(f"SFT      -> DPO    | BLEU-1: {b1_sft*100:.2f} -> {b1_dpo*100:.2f} ({(b1_dpo-b1_sft)*100:+.2f}) | ROUGE-L: {rl_sft*100:.2f} -> {rl_dpo*100:.2f}")

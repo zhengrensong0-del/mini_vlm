@@ -25,6 +25,11 @@
   - 两阶段训练：**Stage 1** 冻结底座仅训 Projector（`0.254%` 参数，`lr=1e-3`）→ **Stage 2** 注入 LoRA 联合微调 Projector + LoRA（`0.345%` 参数，`lr=2e-4`）
   - 集成梯度累积（`batch=2 × accum=8 = 等效 batch 16`）、梯度裁剪（`max_norm=1.0`）、余弦退火学习率、TensorBoard 监控与仅 `3.91 MB` 的轻量增量 Checkpoint 保存
 
+- **多模态 DPO 偏好对齐**（[dpo.py](dpo.py)）：
+  - 纯 PyTorch 手写 `compute_seq_logps` 与 `dpo_loss`（隐式 KL 约束 + `-F.logsigmoid` 数值稳定实现）
+  - **零双份显存复用技巧**：将 Stage 2 SFT LoRA 通过 `merge_weights()` 合并进底座后注入全新 DPO LoRA，前向时通过 `disable_lora()` 临时置零 `scaling` 充当冻结 `ref_model`，省去第二份 588M 模型显存
+  - 构造跨遥感地物类别硬负样本对，初始步验证 `loss = 0.6931 (ln 2), margin = 0.000`，训练后 `loss → 0.57, margin → +0.26, acc → 100%`（增量权重仅 `1.06 MB`）
+
 ## 遥感测试集评测结果（[eval_and_chat.py](eval_and_chat.py)）
 
 在 RSICD 未见测试集（随机均衡抽取 20 张跨类别遥感影像）上的对比：

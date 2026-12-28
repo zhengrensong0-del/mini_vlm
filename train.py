@@ -116,6 +116,8 @@ def save_trainable_checkpoint(model: MiniVLM, path: str):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--siglip_dir", type=str, default="./siglip-base-224")
+    parser.add_argument("--qwen_dir", type=str, default="../mini_qwen/qwen2.5-0.5b")
     parser.add_argument("--max_samples", type=int, default=2000, help="0 表示使用全量训练集")
     parser.add_argument("--val_samples", type=int, default=64)
     parser.add_argument("--batch_size", type=int, default=2)
@@ -124,17 +126,17 @@ if __name__ == "__main__":
     parser.add_argument("--stage2_epochs", type=int, default=2)
     args = parser.parse_args()
 
-    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     print(f"使用设备: {device} (bfloat16)")
 
     max_train = None if args.max_samples == 0 else args.max_samples
-    train_ds = RSICDDataset(split="train", max_samples=max_train)
-    val_ds = RSICDDataset(split="valid", max_samples=args.val_samples)
+    train_ds = RSICDDataset(split="train", max_samples=max_train, siglip_dir=args.siglip_dir, qwen_dir=args.qwen_dir)
+    val_ds = RSICDDataset(split="valid", max_samples=args.val_samples, siglip_dir=args.siglip_dir, qwen_dir=args.qwen_dir)
     collate = make_collate_fn(train_ds.tok.pad_token_id)
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate)
 
-    model = MiniVLM().to(device=device, dtype=torch.bfloat16)
+    model = MiniVLM(siglip_dir=args.siglip_dir, qwen_dir=args.qwen_dir).to(device=device, dtype=torch.bfloat16)
     writer = SummaryWriter(log_dir="./runs/mini_vlm")
 
     p1 = setup_stage1_params(model)
